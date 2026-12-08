@@ -40,6 +40,15 @@ class IOSSceneManifestTests(unittest.TestCase):
         airplay = (ROOT / "crates/horizon-airplay/src/lib.rs").read_text()
         self.assertIn(f'#[name = "{config["UISceneDelegateClassName"]}"]', airplay)
 
+    def test_sdk_27_builds_register_the_scene_accessory(self):
+        # iOS 27 offers the external display only to a registered noninteractive scene accessory; the plist
+        # role alone leaves the phone mirroring. The registration is triggered by the mirror itself
+        # (`UIScreen.isCaptured`), so it needs neither the SDK version nor a scene that already exists.
+        airplay = (ROOT / "crates/horizon-airplay/src/lib.rs").read_text()
+        self.assertIn("externalNonInteractiveSceneAccessoryWithConfiguration:", airplay)
+        self.assertIn("registerSceneAccessory:", airplay)
+        self.assertIn("isCaptured", airplay)
+
 
 if __name__ == "__main__":
     unittest.main()

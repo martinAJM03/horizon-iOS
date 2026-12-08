@@ -9,6 +9,12 @@
 //! [`second_screen`] the bottom half to the second, whose controller is the phone. The cover then draws the
 //! second player's touch controls ([`phone_controls`]) and lets the touches through to the game under it.
 //!
+//! iOS 27 changed how the display is offered: a game built with its SDK gets nothing from the Info.plist role
+//! and needs a registered noninteractive scene accessory instead. The game watches `UIScreen.isCaptured`, which
+//! is true while the system is cloning the phone: that is the mirror iOS falls back to when no display's scene
+//! is open, so the accessory is registered then. iOS 26 has no such class and needs none. What happened goes to
+//! `Documents/horizon-airplay.log`, which the Files app shows: a phone has no console to read it from.
+//!
 //! The game forbids `unsafe`, so the Objective-C lives here. Elsewhere [`screen`] is always `None`.
 
 pub mod audio;
@@ -120,14 +126,15 @@ pub fn phone_controls(buttons: Option<&[Button]>) {
 mod ios {
     use super::{Button, Screen};
     use objc2::rc::Retained;
-    use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+    use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
     use objc2_ui_kit::{
-        NSTextAlignment, UIApplication, UIColor, UIFont, UILabel, UIScene,
-        UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIView, UIViewAutoresizing,
-        UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
-        UIWindowSceneSessionRoleApplication,
+        NSTextAlignment, UIApplication, UIColor, UIDevice, UIFont, UILabel, UIScene,
+        UISceneConfiguration, UISceneConnectionOptions, UISceneDelegate, UISceneSession, UIScreen,
+        UIView, UIViewAutoresizing, UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
+        UIWindowSceneSessionRoleApplication, UIWindowSceneSessionRoleExternalDisplayNonInteractive,
     };
     use std::cell::{Cell, RefCell};
     use std::ptr::NonNull;
@@ -162,6 +169,14 @@ mod ios {
         static IDS: Cell<u64> = const { Cell::new(0) };
         /// `phone_shows_game`: the cover stands aside.
         static PHONE_GAME: Cell<bool> = const { Cell::new(false) };
+        /// Frames the phone's screen has been cloned for while the game played: the mirror iOS falls back to
+        /// when nothing offered it a display's scene, which is the moment to offer the accessory.
+        static MIRRORED: Cell<u32> = const { Cell::new(0) };
+        /// The accessory was asked for: a second registration would offer the display twice.
+        static ASKED: Cell<bool> = const { Cell::new(false) };
+        /// The accessory registration, held while the game plays: iOS offers the display while it is alive,
+        /// and `None` on iOS 26, where the Info.plist role brings the scene.
+        static ACCESSORY: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     }
 
     fn next_id() -> u64 {
@@ -202,6 +217,73 @@ mod ios {
 
     pub(super) fn register() {
         let _ = <Delegate as objc2::ClassType>::class();
+        let system = MainThreadMarker::new().map_or_else(
+            || "unknown".to_string(),
+            |mtm| UIDevice::currentDevice(mtm).systemVersion().to_string(),
+        );
+        let sdk = linked_sdk().map_or_else(|| "unknown".to_string(), |sdk| sdk.to_string());
+        note(&format!("Horizon AirPlay: iOS {system}, linked SDK {sdk}"));
+    }
+
+    /// Appends a line to `Documents/horizon-airplay.log`, which the Files app shows (`UIFileSharingEnabled`).
+    /// A phone has no console a reader can reach, so this is how a build that still mirrors says why.
+    fn note(text: &str) {
+        use std::io::Write;
+        let Ok(home) = std::env::var("HOME") else {
+            return;
+        };
+        let path = std::path::Path::new(&home).join("Documents/horizon-airplay.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{text}");
+        }
+    }
+
+    /// The major version of the SDK the bundle was linked with, from its `DTSDKName` (`iphoneos26.5`): written
+    /// here, because whether the Info.plist role still brings the display depends on it.
+    fn linked_sdk() -> Option<u32> {
+        let bundle = NSBundle::mainBundle();
+        let info = bundle.infoDictionary()?;
+        let name = info.objectForKey(&NSString::from_str("DTSDKName"))?;
+        let name = name.downcast::<NSString>().ok()?;
+        name.to_string()
+            .strip_prefix("iphoneos")?
+            .split('.')
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// Registers the phone's view controller for a noninteractive scene accessory, which is what a build of the
+    /// 27 SDK needs before iOS connects the display's scene (the Info.plist role stops working there). `None`
+    /// on iOS 26, where the class does not exist and the plist role is enough.
+    fn register_accessory(window: &UIWindow) -> Option<Retained<AnyObject>> {
+        let accessory_class = AnyClass::get(c"UISceneAccessory")?;
+        let controller = window.rootViewController()?;
+        // SAFETY: a UIKit constant, read on the main thread.
+        let role = unsafe { UIWindowSceneSessionRoleExternalDisplayNonInteractive };
+        let configuration = UISceneConfiguration::initWithName_sessionRole(
+            MainThreadMarker::from(&*window).alloc(),
+            Some(&NSString::from_str("AirPlay")),
+            role,
+        );
+        // SAFETY: this file's `Delegate`, which receives the display's scene and puts a window in it.
+        unsafe { configuration.setDelegateClass(Some(<Delegate as objc2::ClassType>::class())) };
+        // SAFETY: UIKit selectors and objects, sent on the main thread; the configuration outlives both.
+        unsafe {
+            let accessory: *mut AnyObject = msg_send![
+                accessory_class,
+                externalNonInteractiveSceneAccessoryWithConfiguration: &*configuration
+            ];
+            if accessory.is_null() {
+                return None;
+            }
+            let registration: *mut AnyObject = msg_send![
+                &*controller,
+                registerSceneAccessory: accessory
+            ];
+            // Not a create rule, so +0: retained here for as long as the state holds it.
+            Retained::retain(registration)
+        }
     }
 
     fn flexible() -> UIViewAutoresizing {
@@ -219,6 +301,12 @@ mod ios {
         view.setBackgroundColor(Some(&UIColor::blackColor()));
         window.setRootViewController(Some(&controller));
         window.setHidden(false);
+        note(&format!(
+            "display scene connected: {:.0}x{:.0} at {:.1}x",
+            view.bounds().size.width,
+            view.bounds().size.height,
+            scene.screen().scale()
+        ));
         let idle = label(mtm, view.bounds(), "Game is not running", 28.0);
         idle.setAutoresizingMask(flexible());
         idle.setBackgroundColor(Some(&UIColor::blackColor()));
@@ -239,6 +327,7 @@ mod ios {
     }
 
     fn disconnect(scene: &UIScene) {
+        note("display scene disconnected");
         STATE.with(|s| {
             let mut state = s.borrow_mut();
             if state.as_ref().is_some_and(|st| {
@@ -249,6 +338,17 @@ mod ios {
                 cover.view.removeFromSuperview();
             }
         });
+    }
+
+    /// The system is cloning the phone's screen to another display: AirPlay mirroring (or a recording). A
+    /// window on a display's own scene ends the clone, so this is true exactly while none is open. Deprecated
+    /// in iOS 27 for a trait collection this crate's bindings predate; the property still reports the clone.
+    #[allow(deprecated)]
+    fn mirrored() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        UIScreen::mainScreen(mtm).isCaptured()
     }
 
     /// The phone's own window: the one in the scene with the application role.
@@ -300,13 +400,20 @@ mod ios {
     }
 
     fn screen_of(state: &State, view: &View) -> Screen {
+        let screen = state.scene.screen();
         let bounds = view.view.bounds();
-        let scale = state.scene.screen().scale();
+        // A view that layout has not reached yet has no size of its own: the display's is the one it gets.
+        let bounds = if bounds.size.width > 0.0 && bounds.size.height > 0.0 {
+            bounds.size
+        } else {
+            screen.bounds().size
+        };
+        let scale = screen.scale();
         Screen {
             id: view.id,
             size: (
-                (bounds.size.width * scale).round().max(1.0) as u32,
-                (bounds.size.height * scale).round().max(1.0) as u32,
+                (bounds.width * scale).round().max(1.0) as u32,
+                (bounds.height * scale).round().max(1.0) as u32,
             ),
             view: NonNull::from(&*view.view).cast(),
         }
@@ -338,11 +445,42 @@ mod ios {
     }
 
     pub(super) fn screen(cover: bool, split: bool) -> Option<Screen> {
+        // The phone's screen being cloned while the game plays is the mirror iOS falls back to when nothing
+        // offered it a display's scene. A moment of it is the sign that the accessory is needed (iOS 27 stops
+        // taking the Info.plist role); registered once, and held for as long as the game plays.
+        if cover && !ASKED.with(Cell::get) {
+            if mirrored() {
+                let frames = MIRRORED.with(|frames| {
+                    frames.set(frames.get().saturating_add(1));
+                    frames.get()
+                });
+                if frames > 60
+                    && let Some(mtm) = MainThreadMarker::new()
+                    && let Some(window) = phone_window(mtm)
+                {
+                    ASKED.with(|asked| asked.set(true));
+                    let registration = register_accessory(&*window);
+                    note(&format!(
+                        "phone mirrored, no display scene: accessory {}",
+                        if registration.is_some() { "registered" } else { "unavailable" }
+                    ));
+                    ACCESSORY.with(|held| *held.borrow_mut() = registration);
+                }
+            } else {
+                MIRRORED.with(|frames| frames.set(0));
+            }
+        }
         STATE.with(|s| {
             let mut state = s.borrow_mut();
             let state = state.as_mut()?;
             if cover && state.cover.is_none() {
                 state.cover = cover_phone(MainThreadMarker::from(&*state.view.view));
+                let bounds = state.view.view.bounds();
+                note(&format!(
+                    "game on the display: {:.0}x{:.0}",
+                    bounds.size.width * state.scene.screen().scale(),
+                    bounds.size.height * state.scene.screen().scale()
+                ));
             }
             state.idle.setHidden(cover);
             if !cover {
