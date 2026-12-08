@@ -78,10 +78,14 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Horizon finds worlds opened to LAN, and takes game files from your computer on this network.</string>
+	<!-- Two scenes, not one: the phone's, and the AirPlay display's below. While
+	     UIApplicationSupportsMultipleScenes is false UIKit never creates a second scene, so the external display
+	     role is never handed out and iOS mirrors the phone instead (Dynamic Island included). Keeping the role and
+	     the flag apart is what made AirPlay look unsupported (packaging/ios/README.md). -->
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
 		<key>UISceneConfigurations</key>
 		<dict>
 			<key>UIWindowSceneSessionRoleApplication</key>

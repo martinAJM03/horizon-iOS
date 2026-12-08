@@ -1,4 +1,4 @@
-"""Guard the scene adoption required to launch SDK-27 builds on iPadOS 27."""
+"""Guard the scene adoption required to launch SDK-27 builds on iPadOS 27, and the second scene AirPlay needs."""
 import plistlib
 import unittest
 from pathlib import Path
@@ -11,7 +11,9 @@ class IOSSceneManifestTests(unittest.TestCase):
         with (ROOT / "packaging/ios/GameInfo.plist").open("rb") as source:
             info = plistlib.load(source)
         manifest = info["UIApplicationSceneManifest"]
-        self.assertIs(manifest["UIApplicationSupportsMultipleScenes"], False)
+        # A second scene is what the external display role below asks for; UIKit creates none while this is
+        # false, so AirPlay would silently fall back to mirroring the phone.
+        self.assertIs(manifest["UIApplicationSupportsMultipleScenes"], True)
         configs = manifest["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"]
         self.assertEqual(len(configs), 1)
         self.assertEqual(configs[0]["UISceneClassName"], "UIWindowScene")
@@ -24,6 +26,19 @@ class IOSSceneManifestTests(unittest.TestCase):
             config = plistlib.load(source)["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]
         backend = (ROOT / "third_party/winit/src/platform_impl/ios/scene.rs").read_text()
         self.assertIn(f'const NAME: &\'static str = "{config["UISceneDelegateClassName"]}";', backend)
+
+    def test_airplay_scene_names_the_registered_delegate(self):
+        with (ROOT / "packaging/ios/GameInfo.plist").open("rb") as source:
+            configs = plistlib.load(source)["UIApplicationSceneManifest"]["UISceneConfigurations"]
+        config = configs["UIWindowSceneSessionRoleExternalDisplayNonInteractive"][0]
+        self.assertEqual(config["UISceneClassName"], "UIWindowScene")
+        self.assertEqual(config["UISceneConfigurationName"], "AirPlay")
+        # Unique names, or iOS cannot tell the phone's configuration from the display's.
+        phone = configs["UIWindowSceneSessionRoleApplication"][0]["UISceneConfigurationName"]
+        self.assertNotEqual(config["UISceneConfigurationName"], phone)
+        # The class is defined in Rust, and made known before the event loop (horizon_airplay::register).
+        airplay = (ROOT / "crates/horizon-airplay/src/lib.rs").read_text()
+        self.assertIn(f'#[name = "{config["UISceneDelegateClassName"]}"]', airplay)
 
 
 if __name__ == "__main__":
