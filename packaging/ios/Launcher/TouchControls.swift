@@ -238,7 +238,11 @@ struct TouchConfiguration: Codable, Equatable {
         let y = max(r.height / 2, min(size.height - r.height / 2, point.y))
         centres[String(button.rawValue)] = TouchCentre(x: x / size.width, y: y / size.height)
     }
-    func snapshot() -> ([Float], UInt32) {
+    /// The layout the game reads. `playing` and `controlsHidden` are the latest state
+    /// the gesture bridge saw: an engine that predates values 120–159 reads only the
+    /// hidden-button bits, so the per-mode switches and the Hide button's way back are
+    /// written there too. Current engines read both.
+    func snapshot(playing: Bool = true, controlsHidden: Bool = false) -> ([Float], UInt32) {
         let points = TouchButton.allCases.flatMap { b -> [Float] in
             guard let c = centres[String(b.rawValue)], c.valid else { return [.nan, .nan] }
             return [Float(c.x), Float(c.y)]
@@ -249,8 +253,13 @@ struct TouchConfiguration: Codable, Equatable {
         }
         let alpha = TouchButton.allCases.map { Float(opacity($0)) }
         // One bit per built-in control from bit 8, in touch.rs's EDITABLE order: a hidden
-        // or deleted control leaves both painting and hit testing.
-        let hidden = hiddenButtons.union(deletedButtons).reduce(UInt32(0)) { $0 | (1 << (8 + UInt32($1.rawValue))) }
+        // or deleted control leaves both painting and hit testing. A control switched off
+        // for this mode is off the layout too, and while the overlay is hidden the Hide
+        // button stays in the layout whatever the editor did with it (a way back).
+        var off = hiddenButtons.union(deletedButtons)
+        off.formUnion(playing ? gameHiddenButtons : menuHiddenButtons)
+        if controlsHidden { off.remove(.hide) }
+        let hidden = off.reduce(UInt32(0)) { $0 | (1 << (8 + UInt32($1.rawValue))) }
         // touch.rs reads these three at 100, 120 and 140, one value per EDITABLE control.
         let corners = TouchButton.allCases.map { Float(roundness($0)) }
         let inGame = TouchButton.allCases.map { Float(showsInGame($0) ? 1 : 0) }
@@ -280,6 +289,10 @@ final class TouchPreferences: ObservableObject {
     private let defaults: UserDefaults
     private let lock = NSLock()
     private var cached: TouchConfiguration
+    /// The last game state the gesture bridge saw, so snapshot() can write the
+    /// per-mode switches and the hidden overlay's way back into the older bits.
+    private var playing = true
+    private var controlsHidden = false
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -361,9 +374,16 @@ final class TouchPreferences: ObservableObject {
         while profiles.contains(where: { $0.name == name }) { name = "\(base) \(n)"; n += 1 }
         return name
     }
+    /// Record the game's current state from the gesture bridge's poll.
+    func setContext(playing: Bool, controlsHidden: Bool) {
+        lock.lock()
+        self.playing = playing
+        self.controlsHidden = controlsHidden
+        lock.unlock()
+    }
     func snapshot() -> ([Float], UInt32) {
         lock.lock(); defer { lock.unlock() }
-        return cached.snapshot()
+        return cached.snapshot(playing: playing, controlsHidden: controlsHidden)
     }
 }
 
@@ -884,6 +904,7 @@ final class TouchGestureBridge: NSObject, UIGestureRecognizerDelegate {
     }
 
     func poll(screen: UInt64, flags: UInt32, width: Double, height: Double, scale: Double, capacity: Int, withContext: Bool = false) -> [[Double]] {
+        TouchPreferences.shared.setContext(playing: flags & 1 != 0, controlsHidden: flags & 16 != 0)
         if flags & 4 != 0 {
             for button in customViews.values {button.release()}
             pending.removeAll();return []
@@ -987,7 +1008,10 @@ final class TouchGestureBridge: NSObject, UIGestureRecognizerDelegate {
         if touch.view is CustomTouchView {return false}
         let location = touch.location(in: surface), p = point(location)
         let configuration = configuration()
-        let visible = configuration.buttons.filter { button in
+        // While the overlay is hidden the engine keeps the Hide button on the layout
+        // even when the editor deleted it (touch::hide_rect), so its spot stays blocked.
+        let buttons = controlsHidden ? [TouchButton.hide] : configuration.buttons
+        let visible = buttons.filter { button in
             if noWorld { return false }
             if controlsHidden { return button == .hide }
             if configuration.hiddenButtons.contains(button) || configuration.deletedButtons.contains(button) { return false }

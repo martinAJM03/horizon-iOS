@@ -3,7 +3,14 @@ import UIKit
 
 final class Kit {
     static let bundle = Bundle(for: Kit.self)
-    static func image(_ name: String) -> Image { Image(name, bundle: bundle) }
+    static func image(_ name: String) -> Image {
+        if UIImage(named: name, in: bundle, compatibleWith: nil) != nil {
+            return Image(name, bundle: bundle)
+        }
+        // A bare dylib has no asset catalog beside it (the injected layout library):
+        // show a native symbol in place of the app's mark.
+        return Image(systemName: name == "horizon-mark" ? "hexagon.fill" : "square.fill")
+    }
 }
 
 /// Semantic UIKit colors adapt to appearance, contrast and accessibility settings.

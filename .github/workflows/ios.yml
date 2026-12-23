@@ -122,6 +122,41 @@ jobs:
               echo "::warning::Discord delivery failed (HTTP $code). The IPA is available in this run's artifacts."
               ;;
           esac
+      - name: Build the touch layout dylib
+        # The launcher and its layout editor as one injectable .dylib, for existing IPAs.
+        # Runs after the .ipa steps so a dylib failure never blocks the game artifact.
+        run: |
+          set -euo pipefail
+          xcodebuild -project packaging/ios/HorizonIOS.xcodeproj \
+            -target HorizonTouchLayout -configuration Release -sdk iphoneos -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY= CODE_SIGNING_REQUIRED=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/build-ios-dylib" \
+            build > xcode-dylib-build.log 2>&1 || { tail -60 xcode-dylib-build.log; exit 1; }
+          dylib=$(find build-ios-dylib -maxdepth 1 -name "*.dylib" | head -n 1)
+          test -n "$dylib"
+          cp "$dylib" HorizonTouchLayout.dylib
+          lipo -info HorizonTouchLayout.dylib
+          symbols=$(nm -gU HorizonTouchLayout.dylib)
+          for symbol in _horizon_launcher_present _horizon_download_present _horizon_touch_snapshot_v2 _horizon_touch_gestures_v2 _horizon_touch_modifiers_v1 _horizon_dlopen; do
+            grep -q " $symbol\$" <<<"$symbols" || { echo "error: HorizonTouchLayout.dylib has no $symbol" >&2; exit 1; }
+          done
+          shasum -a 256 HorizonTouchLayout.dylib > HorizonTouchLayout.dylib.sha256
+      - name: Preserve the dylib failure log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-dylib-failure-log
+          path: xcode-dylib-build.log
+          retention-days: 7
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: horizon-touch-layout-dylib
+          path: |
+            HorizonTouchLayout.dylib
+            HorizonTouchLayout.dylib.sha256
+          retention-days: 7
+          if-no-files-found: error
 
   release:
     needs: ipa
